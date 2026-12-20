@@ -8,12 +8,16 @@ from pathlib import Path
 
 import pdfplumber
 
+from . import ocr as _ocr
+
 
 @dataclass
 class Page:
     number: int
     text: str
     tables_md: list[str] = field(default_factory=list)
+    # True when the text came from OCR rather than the PDF's text layer.
+    ocr: bool = False
 
 
 @dataclass
@@ -28,6 +32,17 @@ class Extracted:
     pages: list[Page]
     transactions: list[Transaction]
     raw_rows: list[list[str]] | None = field(default=None)
+    # 1-based numbers of PDF pages that still have no text after extraction (and OCR, if it ran).
+    empty_pages: list[int] = field(default_factory=list)
+    # 1-based numbers of pages whose text came from OCR, and Tesseract's mean confidence for each.
+    ocr_pages: list[int] = field(default_factory=list)
+    ocr_confidence: dict[int, float | None] = field(default_factory=dict)
+    # Why OCR did not run on pages that needed it (e.g. Tesseract not installed), else None.
+    ocr_skipped_reason: str | None = None
+
+
+class NoExtractableText(RuntimeError):
+    """Raised when a PDF has no extractable text on any page (e.g. a scanned/image-only PDF)."""
 
 
 _MAX_PDF_BYTES = 50 * 1024 * 1024  # 50 MB raw file size cap (decompression bombs are caught separately)
@@ -100,7 +115,8 @@ def _fallback_transactions(text: str) -> list[Transaction]:
     return out
 
 
-def extract(pdf_path: Path) -> Extracted:
+def extract(pdf_path: Path, ocr: bool = True, ocr_lang: str = "eng") -> Extracted:
+    """Extract a PDF. Pages with no text layer are OCR'd locally with Tesseract when `ocr` is True."""
     size = pdf_path.stat().st_size
     if size > _MAX_PDF_BYTES:
         raise ValueError(
@@ -131,21 +147,49 @@ def extract(pdf_path: Path) -> Extracted:
             "The file may contain a decompression bomb or excessively complex content."
         )
 
+    ocr_pages: list[int] = []
+    ocr_confidence: dict[int, float | None] = {}
+    ocr_skipped_reason: str | None = None
+    needs_ocr = [p for p in pages if not (p.text.strip() or p.tables_md)]
+    if needs_ocr:
+        tesseract = _ocr.find_tesseract() if ocr else None
+        if not ocr:
+            ocr_skipped_reason = "OCR was turned off (--no-ocr)."
+        elif tesseract is None:
+            ocr_skipped_reason = "Tesseract OCR is not installed.\n" + _ocr.INSTALL_HINT
+        else:
+            lang = _ocr.validate_lang(ocr_lang)
+            for page in needs_ocr:
+                result = _ocr.ocr_page(pdf_path, page.number, tesseract, lang)
+                if result.text.strip():
+                    page.text = result.text
+                    page.ocr = True
+                    ocr_pages.append(page.number)
+                    ocr_confidence[page.number] = result.confidence
+
     if not transactions:
         joined = "\n".join(p.text for p in pages)
         transactions = _fallback_transactions(joined)
 
-    has_any_content = any(p.text.strip() or p.tables_md for p in pages)
-    if not has_any_content:
-        raise RuntimeError(
-            f"No text or tables extracted from {pdf_path}. This may be a scanned/image PDF.\n"
-            "OCR fallback is not enabled by default. To enable, install:\n"
-            "  pip install pytesseract pdf2image\n"
-            "and a local Tesseract binary (https://github.com/UB-Mannheim/tesseract/wiki),\n"
-            "then re-run with --ocr (not yet implemented)."
+    empty_pages = [p.number for p in pages if not (p.text.strip() or p.tables_md)]
+    if len(empty_pages) == len(pages):
+        if ocr_skipped_reason:
+            how = f"OCR did not run: {ocr_skipped_reason}"
+        else:
+            how = "OCR ran but found no readable text either (blank pages, or a very poor scan)."
+        raise NoExtractableText(
+            f"No text or tables extracted from {pdf_path.name}. "
+            "Every page appears to be an image (e.g. a scanned document).\n" + how
         )
 
-    return Extracted(pages=pages, transactions=transactions)
+    return Extracted(
+        pages=pages,
+        transactions=transactions,
+        empty_pages=empty_pages,
+        ocr_pages=ocr_pages,
+        ocr_confidence=ocr_confidence,
+        ocr_skipped_reason=ocr_skipped_reason,
+    )
 
 
 def extract_csv(csv_path: Path) -> Extracted:
@@ -169,10 +213,10 @@ def extract_markdown(md_path: Path) -> Extracted:
 _SUPPORTED_SUFFIXES = {".pdf", ".csv", ".md", ".markdown"}
 
 
-def extract_file(path: Path) -> Extracted:
+def extract_file(path: Path, ocr: bool = True, ocr_lang: str = "eng") -> Extracted:
     suffix = path.suffix.lower()
     if suffix == ".pdf":
-        return extract(path)
+        return extract(path, ocr=ocr, ocr_lang=ocr_lang)
     if suffix == ".csv":
         return extract_csv(path)
     if suffix in (".md", ".markdown"):

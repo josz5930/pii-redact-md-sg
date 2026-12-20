@@ -19,6 +19,9 @@ htmlcov/
 *.pdf
 *.csv
 
+# Output files
+out/
+
 # Distribution / packaging
 dist/
 build/

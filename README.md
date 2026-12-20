@@ -13,6 +13,12 @@ pip install -r requirements.txt
 python -m spacy download en_core_web_lg
 ```
 
+Optional, for scanned PDFs (see [Scanned / image-only PDFs](#scanned--image-only-pdfs-local-ocr)):
+
+```bash
+winget install --id UB-Mannheim.TesseractOCR
+```
+
 ### MacOS
 
 ```bash
@@ -21,6 +27,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 python -m spacy download en_core_web_lg
+brew install tesseract   # optional, for scanned PDFs
 ```
 
 ## Usage
@@ -40,7 +47,27 @@ The CLI runs an second-pass regex audit on the redacted Markdown. If any raw car
 
 If any file is written, the script has a high confidence that it has most of the instances have been removed.
 
-Note: If `pdfplumber` finds no text, the PDF is image-only. OCR is not auto-enabled. Install Tesseract + `pytesseract` + `pdf2image` separately if needed.
+### Scanned / image-only PDFs (local OCR)
+
+If a PDF page has no text layer (a scanned document, or a statement exported as images), the tool OCRs that page locally with [Tesseract](https://github.com/tesseract-ocr/tesseract). The page is rendered to an image in memory and passed to the `tesseract` program on your machine. Nothing is uploaded, and no temporary image files are written.
+
+Tesseract is a separate program, installed as shown in [Setup](#setup). The tool finds it on your `PATH` or in the default Windows install folder (`C:\Program Files\Tesseract-OCR`). If it is somewhere else, set `TESSERACT_CMD` to the full path of the executable.
+
+```bash
+python redact.py scan.pdf                      # OCR runs automatically on pages with no text
+python redact.py scan.pdf --ocr-lang eng+chi_sim   # other Tesseract languages (install their language data first)
+python redact.py scan.pdf --no-ocr             # skip OCR; image pages are left out
+```
+
+What changes for OCR'd pages:
+
+- They are headed `## Page N (OCR)` in the Markdown and listed under `pages_ocr` in `report.json`, with Tesseract's mean confidence for each page in `ocr_confidence`. The CLI warns when a page scores below 80%.
+- Letters wedged between digits are repaired before redaction (`4111 1l11` → `4111 1111`, `S12O4567D` → `S1204567D`), because one misread character would stop a card number or NRIC from being recognised.
+- They are redacted strictly: any digit run laid out like a card number (13–19 digits, or groups of four) is redacted even if it fails the Luhn check. This can also redact long reference numbers on scanned pages.
+
+**OCR is never perfect. Review OCR'd pages against the original before you share the output.** A badly misread name, email or number may not look like PII to the redactor or the verifier. Low-quality scans (blurry, skewed, low resolution) make this more likely. A text-based copy of the document, such as the bank's downloaded e-statement, is always the safer input.
+
+If OCR is unavailable (Tesseract not installed, or `--no-ocr`), image pages are handled as before: when every page is an image, the file is skipped with an error (with `--all`, the remaining files are still processed); when only some are, those pages are left out of the output, named in a warning, and listed under `pages_without_text` in `report.json`.
 
 ### What's redacted
 
@@ -56,7 +83,7 @@ Most open-source PII sanitizers share a common set of limitations that make them
 
 ### 1. They only accept plain text — not PDFs
 
-Nearly every sanitizer takes a string as input. You are expected to get the text yourself first. This tool extracts text, tables, and transaction rows directly from the PDF, handles multi-page layouts, and falls back gracefully when a page contains no selectable text.
+Nearly every sanitizer takes a string as input. You are expected to get the text yourself first. This tool extracts text, tables, and transaction rows directly from the PDF and handles multi-page layouts. Pages with no selectable text (scanned images) are OCR'd locally, or reported if OCR is unavailable, never silently dropped; see *Scanned / image-only PDFs (local OCR)* above.
 
 ### 2. They use regex only — missing names, addresses, and unstructured PII
 

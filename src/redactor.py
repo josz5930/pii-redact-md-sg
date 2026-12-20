@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sys
 from collections import Counter
 from dataclasses import dataclass
@@ -13,7 +14,7 @@ from presidio_anonymizer import AnonymizerEngine
 from presidio_anonymizer.entities import OperatorConfig
 
 from .recognizers import all_custom
-from .verify import CHECKS, _luhn
+from .verify import CARD_SHAPE, CHECKS, _luhn
 
 _MANIFEST_PATH = Path(__file__).parent.parent / "model_manifest.json"
 _NLP_MODEL = "en_core_web_lg"
@@ -105,9 +106,24 @@ def _token(entity_type: str, value: str) -> str:
     return f"<{entity_type}_{h}>"
 
 
-def _regex_second_pass(text: str) -> tuple[str, Counter]:
-    """Catch whatever Presidio missed using the same patterns as the verifier."""
+def _regex_second_pass(text: str, strict: bool = False) -> tuple[str, Counter]:
+    """Catch whatever Presidio missed using the same patterns as the verifier.
+
+    Card-layout digit runs (CARD_SHAPE) are checked first, on their own boundaries, so a card
+    that follows other digits is not hidden inside a greedy _CARD window that fails Luhn.
+    strict=True is for OCR text, where one misread digit makes a real card number fail Luhn:
+    there a card-layout run is redacted even when its Luhn check fails.
+    """
     counts: Counter = Counter()
+
+    def _card(m: re.Match) -> str:
+        value = m.group(0)
+        if not strict and not _luhn(value):
+            return value
+        counts["CREDIT_CARD"] += 1
+        return _token("CREDIT_CARD", value)
+
+    text = CARD_SHAPE.sub(_card, text)
     for kind, (pattern, luhn_check) in CHECKS.items():
         pieces: list[str] = []
         last = 0
@@ -135,12 +151,43 @@ def build_analyzer() -> AnalyzerEngine:
     return AnalyzerEngine(registry=registry)
 
 
+@dataclass
+class _Span:
+    start: int
+    end: int
+    entity_type: str
+    score: float
+
+
+def _merge_overlaps(results) -> list[_Span]:
+    """Merge overlapping or nested detections into one span covering all of them.
+
+    Presidio often reports the same text twice (an email as EMAIL_ADDRESS and as a URL inside
+    it; "Jane Lim Mei Ling" and "Mei Ling"). Replacing both would cut into the first placeholder
+    and use stale offsets. The merged span takes the union, so no detected character is left
+    out, and the entity type of the longest detection (then the highest score).
+    """
+    merged: list[tuple[_Span, tuple[int, float]]] = []  # span, (length, score) of its best member
+    for r in sorted(results, key=lambda r: (r.start, -(r.end - r.start))):
+        rank = (r.end - r.start, r.score)
+        if merged and r.start < merged[-1][0].end:
+            span, best = merged[-1]
+            span.end = max(span.end, r.end)
+            if rank > best:
+                span.entity_type, span.score = r.entity_type, r.score
+                merged[-1] = (span, rank)
+        else:
+            merged.append((_Span(r.start, r.end, r.entity_type, r.score), rank))
+    return [span for span, _ in merged]
+
+
 class Redactor:
     def __init__(self, analyzer: AnalyzerEngine | None = None):
         self.analyzer = analyzer or build_analyzer()
         self.anonymizer = AnonymizerEngine()
 
-    def redact(self, text: str) -> RedactionResult:
+    def redact(self, text: str, strict: bool = False) -> RedactionResult:
+        """Redact PII from text. strict=True is for OCR text: see _regex_second_pass."""
         # FIND-08: 'text' holds raw PII in the Python heap. Python strings are immutable
         # and their underlying buffer is not zeroed on GC. On systems with a swap file,
         # this data may be written to disk in cleartext. Mitigation: enable full-disk
@@ -155,8 +202,8 @@ class Redactor:
             score_threshold=0.4,
         )
 
-        # Sort descending so offsets remain valid during string replacement.
-        results_sorted = sorted(results, key=lambda r: r.start, reverse=True)
+        # Merge overlaps, then replace from the end so earlier offsets stay valid.
+        results_sorted = sorted(_merge_overlaps(results), key=lambda r: r.start, reverse=True)
 
         out = text
         counts: Counter = Counter()
@@ -177,7 +224,7 @@ class Redactor:
             )
         # Second pass: regex sweep for anything Presidio missed (e.g. card numbers
         # in reference strings, PayLah wallet numbers, etc.).
-        out, regex_counts = _regex_second_pass(out)
+        out, regex_counts = _regex_second_pass(out, strict=strict)
         counts.update(regex_counts)
 
         return RedactionResult(text=out, counts=counts, findings=findings)

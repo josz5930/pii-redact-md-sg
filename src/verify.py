@@ -10,6 +10,12 @@ from dataclasses import dataclass
 
 # 13-19 consecutive digits, allowing spaces/dashes in between (card format).
 _CARD = re.compile(r"\d[\d -]{11,17}\d")
+# Card layouts with digit boundaries: 13-19 contiguous digits, 4-4-4-(1..7) groups, or Amex 4-6-5.
+# _CARD is greedy, so in "12 4111 1111 1111 1111" it takes a window starting at "12" that fails
+# Luhn and the real card is never checked. CARD_SHAPE finds the card on its own boundaries.
+CARD_SHAPE = re.compile(
+    r"(?<!\d)(?:\d{13,19}|\d{4}(?:[ -]\d{4}){2}[ -]\d{1,7}|\d{4}[ -]\d{6}[ -]\d{5})(?!\d)"
+)
 _EMAIL = re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b")
 _IPV4 = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _ETH = re.compile(r"\b0x[a-fA-F0-9]{40}\b")
@@ -76,6 +82,17 @@ def audit(text: str) -> list[Leak]:
             line_no = text.count("\n", 0, m.start()) + 1
             line = lines[line_no - 1] if line_no - 1 < len(lines) else ""
             leaks.append(Leak(kind=kind, value=value, line_no=line_no, line=line))
+    # Cards the greedy _CARD window missed (see CARD_SHAPE).
+    card_ranges = [(l.value, l.line_no) for l in leaks if l.kind == "CREDIT_CARD"]
+    for m in CARD_SHAPE.finditer(text):
+        value = m.group(0)
+        if not _luhn(value):
+            continue
+        line_no = text.count("\n", 0, m.start()) + 1
+        if any(value in v and n == line_no for v, n in card_ranges):
+            continue  # already reported
+        line = lines[line_no - 1] if line_no - 1 < len(lines) else ""
+        leaks.append(Leak(kind="CREDIT_CARD", value=value, line_no=line_no, line=line))
     return leaks
 
 

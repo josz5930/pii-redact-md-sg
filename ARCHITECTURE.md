@@ -11,7 +11,7 @@ flowchart TD
     CLI["**redact.py** — CLI Orchestration\nBatch / single-file · output ACL hardening"]
 
     subgraph Extraction["Extraction — src/extract.py"]
-        PDFEXT["PDF Extractor\npdfplumber · tables · transactions"]
+        PDFEXT["PDF Extractor\npdfplumber · tables · transactions\nTesseract OCR for image-only pages"]
         CSVEXT["CSV Extractor\ncolumn detect · transactions"]
         MDEXT["Markdown Reader"]
     end

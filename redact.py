@@ -21,9 +21,10 @@ def _render_markdown(extracted, redactor: Redactor) -> tuple[str, Counter, list[
     all_findings: list[dict] = []
     parts: list[str] = []
     for page in extracted.pages:
-        parts.append(f"## Page {page.number}\n")
+        parts.append(f"## Page {page.number} (OCR)\n" if page.ocr else f"## Page {page.number}\n")
         if page.text.strip():
-            r = redactor.redact(page.text)
+            # OCR text is redacted strictly: misread digits can break card-number checksums.
+            r = redactor.redact(page.text, strict=page.ocr)
             total_counts.update(r.counts)
             all_findings.extend(r.findings)
             parts.append(r.text.rstrip() + "\n")
@@ -44,12 +45,13 @@ def _redact_markdown_text(text: str, redactor: Redactor) -> tuple[str, Counter, 
 def _render_csv(extracted, redactor: Redactor, csv_path: Path) -> tuple[Counter, int]:
     counts: Counter = Counter()
     n = 0
+    strict = bool(getattr(extracted, "ocr_pages", None))
     with csv_path.open("w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["date", "merchant", "amount", "description"])
         for txn in extracted.transactions:
-            desc_r = redactor.redact(txn.description)
-            merch_r = redactor.redact(txn.description.split("  ")[0] if txn.description else "")
+            desc_r = redactor.redact(txn.description, strict=strict)
+            merch_r = redactor.redact(txn.description.split("  ")[0] if txn.description else "", strict=strict)
             counts.update(desc_r.counts)
             counts.update(merch_r.counts)
             w.writerow([_csv_safe(str(txn.date)), _csv_safe(merch_r.text), _csv_safe(str(txn.amount)), _csv_safe(desc_r.text)])
@@ -115,7 +117,14 @@ def _harden_outdir(outdir: Path) -> None:
 _SUPPORTED = {".pdf", ".csv", ".md", ".markdown"}
 
 
-def _process_one(path: Path, outdir: Path, allow_leaks: bool) -> int:
+def _pages(nums) -> str:
+    return ", ".join(str(n) for n in nums)
+
+
+_LOW_OCR_CONFIDENCE = 80.0
+
+
+def _process_one(path: Path, outdir: Path, allow_leaks: bool, ocr: bool = True, ocr_lang: str = "eng") -> int:
     """Process a single file. Returns exit code: 0=success, 2=bad input, 3=verification failed."""
     try:
         path = path.resolve(strict=True)
@@ -137,8 +146,38 @@ def _process_one(path: Path, outdir: Path, allow_leaks: bool) -> int:
     report_path = outdir / f"{stem}.report.json"
 
     print(f"Extracting {path} ...")
-    extracted = extract_file(path)
+    try:
+        extracted = extract_file(path, ocr=ocr, ocr_lang=ocr_lang)
+    except Exception as e:  # per-file boundary: report and let --all carry on with the next file
+        print(f"error: {e}", file=sys.stderr)
+        return 1
     print(f"  pages: {len(extracted.pages)}, transactions: {len(extracted.transactions)}")
+    if extracted.ocr_pages:
+        conf = ", ".join(
+            f"p{n}: {c:.0f}%" if c is not None else f"p{n}: n/a" for n, c in extracted.ocr_confidence.items()
+        )
+        print(
+            f"warning: page(s) {_pages(extracted.ocr_pages)} had no text layer and were read with local OCR "
+            f"(Tesseract confidence {conf}). OCR can misread characters, so compare those pages with the "
+            "original before sharing the output.",
+            file=sys.stderr,
+        )
+        low = [n for n, c in extracted.ocr_confidence.items() if c is not None and c < _LOW_OCR_CONFIDENCE]
+        if low:
+            print(
+                f"warning: OCR confidence is low on page(s) {_pages(low)}; the scan may be blurry or skewed. "
+                "Check every number and name on those pages by hand.",
+                file=sys.stderr,
+            )
+    if extracted.empty_pages:
+        reason = f" ({extracted.ocr_skipped_reason.splitlines()[0]})" if extracted.ocr_skipped_reason else ""
+        print(
+            f"warning: no text found on page(s) {_pages(extracted.empty_pages)} of {len(extracted.pages)}{reason}; "
+            "they are NOT included in the output. Check those pages by hand.",
+            file=sys.stderr,
+        )
+        if extracted.ocr_skipped_reason and "not installed" in extracted.ocr_skipped_reason:
+            print(extracted.ocr_skipped_reason.split("\n", 1)[1], file=sys.stderr)
 
     print("Loading Presidio analyzer (this takes a few seconds) ...")
     redactor = Redactor()
@@ -234,6 +273,10 @@ def _process_one(path: Path, outdir: Path, allow_leaks: bool) -> int:
         "findings": all_findings[:500],
         "total_findings": len(all_findings),
         "findings_truncated": len(all_findings) > 500,
+        "pages_without_text": extracted.empty_pages,
+        "pages_ocr": extracted.ocr_pages,
+        "ocr_confidence": {str(n): c for n, c in extracted.ocr_confidence.items()},
+        "ocr_skipped_reason": extracted.ocr_skipped_reason,
     }
     if leaked:
         report_data["UNSAFE_leaks"] = [l.__dict__ for l in leaked]
@@ -249,6 +292,11 @@ def _process_one(path: Path, outdir: Path, allow_leaks: bool) -> int:
         ext = p.suffix.lower()
         label = "Markdown" if ext == ".md" else ("CSV" if ext == ".csv" else "Report")
         print(f"{label:<10}: {p}")
+    if extracted.ocr_pages:
+        print(f"\nNOTE: page(s) {_pages(extracted.ocr_pages)} were read with OCR (marked '(OCR)' in the Markdown). "
+              "Check them against the original: OCR mistakes can hide PII from the redactor.")
+    if extracted.empty_pages:
+        print(f"\nNOTE: page(s) {_pages(extracted.empty_pages)} had no text and are missing from the output.")
     print("\nOpen the output file, Ctrl-F for your own card last-4, email, phone, postal code.")
     print("If those still appear, DO NOT paste into the LLM — re-run with --allow-leaks or file a bug.")
     return 0
@@ -271,6 +319,14 @@ def main(argv: list[str] | None = None) -> int:
         "--allow-leaks",
         action="store_true",
         help="Skip the verifier refusal (DANGEROUS — prints leaks and still writes).",
+    )
+    parser.add_argument(
+        "--no-ocr", dest="ocr", action="store_false",
+        help="Do not OCR pages that have no text layer (by default they are OCR'd locally with Tesseract).",
+    )
+    parser.add_argument(
+        "--ocr-lang", default="eng",
+        help="Tesseract language(s) for OCR, e.g. 'eng' or 'eng+chi_sim'. Default: eng.",
     )
     args = parser.parse_args(argv)
 
@@ -305,7 +361,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"\n{'=' * 60}")
             print(f"Processing: {p.name}")
             print(f"{'=' * 60}")
-            results[p] = _process_one(p, args.outdir, args.allow_leaks)
+            results[p] = _process_one(p, args.outdir, args.allow_leaks, args.ocr, args.ocr_lang)
 
         passed = [p for p, code in results.items() if code == 0]
         failed = [p for p, code in results.items() if code != 0]
@@ -314,7 +370,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  FAILED: {p}", file=sys.stderr)
         return 0 if not failed else 1
 
-    return _process_one(args.input, args.outdir, args.allow_leaks)
+    return _process_one(args.input, args.outdir, args.allow_leaks, args.ocr, args.ocr_lang)
 
 
 if __name__ == "__main__":
